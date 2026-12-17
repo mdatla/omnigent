@@ -170,12 +170,29 @@ jobs:
           print("compose services:", ", ".join(sorted(doc["services"])))
           PY
 
+
   build:
-    name: Build and push images
+    name: Build and push ${{ matrix.image }}
     needs: sync
     # force_build lets a manual run rebuild without an upstream change.
     if: needs.sync.outputs.changed == 'true' || inputs.force_build == true || github.event_name == 'push'
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: omnigent-server
+            context: .
+            file: deploy/docker/Dockerfile
+            target: runtime
+          - image: omnigent-host
+            context: .
+            file: deploy/docker/Dockerfile
+            target: host
+          - image: omnigent-obsidian-sync
+            context: deploy/unraid
+            file: deploy/unraid/Dockerfile.obsidian-sync
+            target: ''
     steps:
       - name: Checkout synced main
         uses: actions/checkout@v4
@@ -190,6 +207,7 @@ jobs:
       #   applies in reverse -> the fix is upstream; warn and continue
       #   does not apply     -> upstream moved; fail and rebase the patch
       - name: Apply downstream patches
+        if: matrix.context == '.'
         shell: bash
         run: |
           set -euo pipefail
@@ -225,71 +243,38 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # ---- server image (default Dockerfile target) -------------------------
-      - name: Build and push server
+      # No cache-from/cache-to: BuildKit's GHA cache export (mode=max) uploaded
+      # ~3-4 min of layers on every run, more than the ~70s cold rebuild it
+      # saved for each image. Server/host/sidecar run as parallel matrix jobs
+      # to keep wall time near the slowest single image (host).
+      - name: Build and push ${{ matrix.image }}
         uses: docker/build-push-action@v6
         with:
-          context: .
-          file: deploy/docker/Dockerfile
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          target: ${{ matrix.target }}
           # amd64 only: the Unraid box is amd64, and a single-arch build keeps
           # the workflow inside the free runner budget. Add linux/arm64 here if
           # an arm64 host ever joins the stack.
           platforms: linux/amd64
           push: true
           tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/omnigent-server:latest
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/omnigent-server:sha-${{ steps.tags.outputs.sha }}
-          cache-from: type=gha,scope=server
-          cache-to: type=gha,scope=server,mode=max
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.image }}:latest
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.image }}:sha-${{ steps.tags.outputs.sha }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=fork-${{ steps.tags.outputs.date }}
-
-      # ---- host image (`host` target) ---------------------------------------
-      - name: Build and push host
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: deploy/docker/Dockerfile
-          target: host
-          platforms: linux/amd64
-          push: true
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/omnigent-host:latest
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/omnigent-host:sha-${{ steps.tags.outputs.sha }}
-          cache-from: type=gha,scope=host
-          cache-to: type=gha,scope=host,mode=max
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=fork-${{ steps.tags.outputs.date }}
-
-      # ---- obsidian sync sidecar -------------------------------------------
-      - name: Build and push obsidian-sync
-        uses: docker/build-push-action@v6
-        with:
-          context: deploy/unraid
-          file: deploy/unraid/Dockerfile.obsidian-sync
-          platforms: linux/amd64
-          push: true
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/omnigent-obsidian-sync:latest
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/omnigent-obsidian-sync:sha-${{ steps.tags.outputs.sha }}
-          cache-from: type=gha,scope=obsidecar
-          cache-to: type=gha,scope=obsidecar,mode=max
 
       - name: Summary
         shell: bash
         run: |
           {
-            echo "### Images pushed"
+            echo "### Image pushed"
             echo ""
             echo "| image | tags |"
             echo "|---|---|"
-            echo "| \`${REGISTRY}/${IMAGE_NAMESPACE}/omnigent-server\` | \`latest\`, \`sha-${SHA}\` |"
-            echo "| \`${REGISTRY}/${IMAGE_NAMESPACE}/omnigent-host\` | \`latest\`, \`sha-${SHA}\` |"
-            echo "| \`${REGISTRY}/${IMAGE_NAMESPACE}/omnigent-obsidian-sync\` | \`latest\`, \`sha-${SHA}\` |"
+            echo "| \`${REGISTRY}/${IMAGE_NAMESPACE}/${{ matrix.image }}\` | \`latest\`, \`sha-${SHA}\` |"
             echo ""
             echo "Deploy on the Docker host:"
             echo '```'
