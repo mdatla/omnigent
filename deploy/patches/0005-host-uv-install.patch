@@ -1,14 +1,15 @@
 diff --git a/deploy/docker/Dockerfile b/deploy/docker/Dockerfile
-index 947e577..3b53001 100644
+index 947e577..54bb9a9 100644
 --- a/deploy/docker/Dockerfile
 +++ b/deploy/docker/Dockerfile
-@@ -396,7 +396,9 @@ RUN set -eu; \
+@@ -396,7 +396,10 @@ RUN set -eu; \
  # site-packages and imports no longer require /build at runtime.
  COPY --from=builder /opt/venv /opt/venv
  COPY --from=builder /build /build
 -RUN pip install --no-cache-dir /build /build/sdks/python-client /build/sdks/ui \
 +COPY --from=builder /usr/local/bin/uv /usr/local/bin/uv
-+RUN uv pip install --python /opt/venv/bin/python --no-cache-dir \
++RUN rm -f /opt/venv/lib/python*/site-packages/*editable*.pth \
++ && uv pip install --python /opt/venv/bin/python --no-cache-dir --reinstall \
 +      /build /build/sdks/python-client /build/sdks/ui \
   && ! grep -R --include='*.pth' --include='*.egg-link' -nE '/build(/|$)' /opt/venv/lib/python*/site-packages
  
