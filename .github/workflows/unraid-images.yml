@@ -59,6 +59,7 @@ concurrency:
 permissions:
   contents: write   # sync job pushes the merge commit
   packages: write   # build job pushes to ghcr.io/mdatla/*
+  actions: write    # sync job disables upstream workflows after each merge
 
 env:
   UPSTREAM_REPO: omnigent-ai/omnigent
@@ -127,6 +128,25 @@ jobs:
           fi
           echo "sha=${after}" >> "$GITHUB_OUTPUT"
           git push origin HEAD:main
+
+      # Upstream ships ~90 workflows (CI, releases, stale-bot, etc.) that this
+      # fork does not use. Deleting the files would create modify/delete merge
+      # conflicts on every upstream sync, so they stay in the tree and stay
+      # disabled. New workflow files added upstream arrive active; disable
+      # everything except this workflow after each sync.
+      - name: Disable upstream workflows
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/workflows" \
+            --jq '.workflows[] | select(.path != ".github/workflows/unraid-images.yml" and .state == "active") | [.id, .name] | @tsv' |
+          while IFS=$'\t' read -r id name; do
+            [ -n "$id" ] || continue
+            gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/${id}/disable" --silent
+            echo "disabled: ${name} (${id})"
+          done
 
       - name: Smoke-test the merged tree
         shell: bash
