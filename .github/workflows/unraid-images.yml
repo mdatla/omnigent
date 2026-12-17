@@ -73,6 +73,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       changed: ${{ steps.merge.outputs.changed }}
+      needs_build: ${{ steps.merge.outputs.needs_build }}
       sha: ${{ steps.merge.outputs.sha }}
     steps:
       - name: Checkout fork main
@@ -108,6 +109,7 @@ jobs:
           if git merge-base --is-ancestor "$upstream_sha" HEAD; then
             echo "Fork already contains upstream main; nothing to merge."
             echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "needs_build=false" >> "$GITHUB_OUTPUT"
             echo "sha=${before}" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -121,11 +123,23 @@ jobs:
           fi
 
           after="$(git rev-parse HEAD)"
+          needs_build=false
           if [ "$after" = "$before" ]; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
             echo "changed=true" >> "$GITHUB_OUTPUT"
+            while IFS= read -r path; do
+              [ -n "$path" ] || continue
+              case "$path" in
+                docs/*|tests/*|.github/*|*.md) ;;
+                *) needs_build=true; break ;;
+              esac
+            done < <(git diff --name-only "$before" "$after")
+            if [ "$needs_build" = false ]; then
+              echo "Only docs/tests changed; image build will be skipped."
+            fi
           fi
+          echo "needs_build=${needs_build}" >> "$GITHUB_OUTPUT"
           echo "sha=${after}" >> "$GITHUB_OUTPUT"
           git push origin HEAD:main
 
@@ -175,7 +189,7 @@ jobs:
     name: Build and push ${{ matrix.image }}
     needs: sync
     # force_build lets a manual run rebuild without an upstream change.
-    if: needs.sync.outputs.changed == 'true' || inputs.force_build == true || github.event_name == 'push'
+    if: needs.sync.outputs.needs_build == 'true' || inputs.force_build == true || github.event_name == 'push'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -235,6 +249,8 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+        with:
+          cleanup: false
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
@@ -258,6 +274,7 @@ jobs:
           # an arm64 host ever joins the stack.
           platforms: linux/amd64
           push: true
+          provenance: false
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.image }}:latest
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.image }}:sha-${{ steps.tags.outputs.sha }}
