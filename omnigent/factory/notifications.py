@@ -5,10 +5,10 @@ events in pages across workspaces and settles each one:
 
 - A person's comment goes to the roles it ``@``-mentions, or else to one responder
   (:func:`~omnigent.factory.responder.responder_order`), with the project's router last.
-- A move into the project's review stage hands the ticket to its Reviewer, the first
-  one when the project names several. While the ticket is there, an agent's comment
-  passes between that Reviewer and the worker. The other reviewers aren't workers, so
-  their comments aren't passed on and the Reviewer's comments don't go to them.
+- A move into the project's review stage hands the ticket to each of its reviewers,
+  once the first one, the Reviewer, can take it. While the ticket is there, an agent's
+  comment passes between the Reviewer and the worker. The Reviewer's comments don't go to
+  the other reviewers. Their comments are relayed to the worker, not to the first Reviewer.
 - Anything else waits for the router's digest (``DIGEST_PENDING``).
 
 Each project's events are read in their workspace and as the project's owner, and only
@@ -33,6 +33,7 @@ import contextlib
 import contextvars
 import hashlib
 import logging
+import re
 import time
 import uuid
 from collections import OrderedDict, deque
@@ -73,7 +74,7 @@ from omnigent.factory.board_scan import (
     SYSTEM_ACTOR,
     BoardScan,
     BoardScanDelivery,
-    positive_seconds,
+    seconds_or_off,
 )
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
@@ -89,12 +90,15 @@ from omnigent.factory.responder import (
     MENTIONED_AWAY,
     ROUTER,
     WORKER,
+    RelayAuthor,
     comment_turn,
+    relay_ask,
     relay_turn,
     responder_order,
     review_turn,
     ticket_batch_turn,
 )
+from omnigent.factory.signoffs import APPROVED_LABEL, label_values
 from omnigent.factory.stages import project_stages, review_stage
 from omnigent.factory.ticket_store import (
     HANDOFF_PAYLOAD_KEY,
@@ -235,6 +239,8 @@ CANDIDATE_CURSORS_MAX = 1000
 LEVEL_CAPS = (LEVEL_READ, LEVEL_EDIT)
 #: The key under which a tool call's actor carries its session's cap, as a level number.
 LEVEL_CAP_ACTOR_KEY = "level_cap"
+#: Set by the MCP gateway only for a call whose turn-opening input it verified: its author.
+OPENER_PROOF_ACTOR_KEY = "opening_input_author"
 
 
 @dataclass(frozen=True)
@@ -330,6 +336,8 @@ class _Plan:
     tiers: Iterable[list[_Delivery] | None] = field(default_factory=list)
     automatic: str | None = None
     relay: bool = False
+    # A listed recipient has no session yet, so the event stays pending after its tier.
+    hold: bool = False
 
 
 def _commenters(comments: Sequence[TicketEvent]) -> list[str]:
@@ -361,6 +369,37 @@ def _sender_names(roles: Mapping[str, ProjectIdentity]) -> dict[str, str]:
     return {role.active_session_id: role.name for role in roles.values() if role.active_session_id}
 
 
+#: Labels whose value names a commit the Reviewer approved, so it isn't a new head. Gate
+#: labels can move to a new head before its review, so they don't count.
+_REVIEWED_LABELS = (APPROVED_LABEL,)
+_REVIEWER_NAME = re.compile(r"\breviewer\b", re.IGNORECASE)
+
+
+def _relay_author(
+    roles: Mapping[str, ProjectIdentity], session_id: str, router_id: str | None
+) -> RelayAuthor:
+    """Which :data:`RELAY_AUTHORS` kind wrote a comment relayed to the Reviewer.
+
+    A role named as a reviewer that isn't one of the project's reviewers still reviews.
+    """
+    role = next((role for role in roles.values() if role.active_session_id == session_id), None)
+    if role is None:
+        return "worker"
+    if role.is_lead:
+        return "lead"
+    if role.id == router_id:
+        return "router"
+    return "reviewer" if _REVIEWER_NAME.search(role.name) else "worker"
+
+
+def _assigned_identity_id(ticket: Ticket) -> str | None:
+    """The identity id of the role *ticket* is assigned to, or ``None`` for a person or no one."""
+    value = next(
+        (label["value"] for label in ticket.labels if label["key"] == ASSIGNEE_LABEL), None
+    )
+    return assigned_identity(value)
+
+
 class _HopRoles:
     """The project's roles, read at most once in one planning hop."""
 
@@ -388,9 +427,11 @@ class FactoryNotifications:
     :param batch_writes_enabled: Whether compatible readers permit new digest reservations.
     :param interval_scale: Multiplies the loop's waits between passes (``POLL_SECONDS``,
         ``DIGEST_POLL_SECONDS`` and ``LEASE_POLL_SECONDS`` together), read once per tick.
-        Anything but a positive finite number keeps the built-in waits.
-    :param scan_interval: Seconds between board scans, read before each scan. Anything but
-        a positive finite number keeps ``SCAN_SECONDS``.
+        A negative value turns delivery off: the loop runs no passes, writes no lease, and
+        reads the scale again every ``POLL_SECONDS``. Events stay pending until it is back
+        on. Zero or anything else that isn't a number keeps the built-in waits.
+    :param scan_interval: Seconds between board scans, read before each scan. A negative
+        value turns the scan off; zero or a non-number keeps ``SCAN_SECONDS``.
     """
 
     def __init__(
@@ -425,8 +466,8 @@ class FactoryNotifications:
         self._legacy_polling = False
         self._batch_writes_enabled = batch_writes_enabled
         self._interval_scale = interval_scale
-        # The scale read at the start of this tick; 1.0 until the first read.
-        self._scale = 1.0
+        # The scale read at the start of this tick; 1.0 until the first read, None when off.
+        self._scale: float | None = 1.0
         self._board_scan_delivery = board_scan_delivery
         self._board_deliveries = 0
         self._board_scan = BoardScan(
@@ -449,6 +490,8 @@ class FactoryNotifications:
         self._retry_at: OrderedDict[tuple[int, str, str], tuple[int, float]] = OrderedDict()
         self._latest_delivery: dict[tuple[int, str, str], bool | None] = {}
         self._candidate_cursors: OrderedDict[tuple[int, str, str], str] = OrderedDict()
+        # Delivery ids a held event already handed off, so its retries skip them.
+        self._held_deliveries: OrderedDict[str, None] = OrderedDict()
         self._relays: dict[tuple[int, str, str], deque[tuple[str, float]]] = {}
         # Each project's roles, loaded once per delivery pass.
         self._pass_roles: dict[tuple[int, str], _HopRoles] = {}
@@ -613,13 +656,16 @@ class FactoryNotifications:
         """Share each tick's ownership answers across the outbox and board scan."""
         assert self._owned_projects is not None
         while True:
+            await self._read_scale()
+            if self._scale is None:
+                await asyncio.sleep(POLL_SECONDS)
+                continue
             try:
                 resolve = self._runtime.project_ownership.for_tick(self._owned_projects)
                 await self.run_pass(resolve=resolve)
                 await self._board_scan.maybe_scan(leased=False, resolve=resolve)
             except Exception:
                 _logger.exception("Could not deliver Factory ticket activity")
-            await self._read_scale()
             await asyncio.sleep(LEASE_POLL_SECONDS * self._scale)
 
     async def _run(self) -> None:
@@ -627,6 +673,10 @@ class FactoryNotifications:
         due_at = self._monotonic()
         while True:
             await self._read_scale()
+            if self._scale is None:
+                await self._wait_while_off()
+                timed = True
+                continue
             interval = LEASE_POLL_SECONDS
             try:
                 # Local events bypass the polling lease on every pod.
@@ -656,12 +706,18 @@ class FactoryNotifications:
                 timed = True
             self._wake.clear()
 
+    async def _wait_while_off(self) -> None:
+        """Sleep ``POLL_SECONDS`` without a pass; a local event only ends the wait early."""
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self._wake.wait(), POLL_SECONDS)
+        self._wake.clear()
+
     async def _read_scale(self) -> None:
         """Read this tick's interval scale off the event loop; a failed read keeps 1.0."""
         if self._interval_scale is None:
             return
         try:
-            self._scale = positive_seconds(await asyncio.to_thread(self._interval_scale), 1.0)
+            self._scale = seconds_or_off(await asyncio.to_thread(self._interval_scale), 1.0)
         except Exception:
             _logger.warning("Could not read the Factory loop interval scale", exc_info=True)
             self._scale = 1.0
@@ -694,7 +750,7 @@ class FactoryNotifications:
             return True
         self._set_legacy_polling(False)
         if saved is None:
-            self._election_at = self._monotonic() + LEASE_POLL_SECONDS * self._scale
+            self._election_at = self._monotonic() + LEASE_POLL_SECONDS * (self._scale or 1.0)
             return False
         self._election_at = 0.0
         self._lease_until = started + LEASE_SECONDS
@@ -1399,12 +1455,17 @@ class FactoryNotifications:
             for delivery in tier:
                 if self._clock() - event.created_at >= PENDING_MAX_AGE_SECONDS:
                     return None
+                stable_id = delivery_id(event, delivery.session.id)
+                if stable_id in self._held_deliveries:
+                    # Accepted on an earlier pass while the event was held.
+                    taken.append(delivery)
+                    continue
                 attempt = asyncio.create_task(
                     self._deliver(
                         delivery.session,
                         delivery.text,
                         actor=actor,
-                        stable_id=delivery_id(event, delivery.session.id),
+                        stable_id=stable_id,
                         automatic=plan.automatic,
                     )
                 )
@@ -1442,9 +1503,13 @@ class FactoryNotifications:
                     taken.append(delivery)
                     if plan.relay:
                         self._record_relay(event)
+                    if plan.hold:
+                        self._held_deliveries[stable_id] = None
+                        while len(self._held_deliveries) > CANDIDATE_CURSORS_MAX:
+                            self._held_deliveries.popitem(last=False)
             # Another replica may own a preferred responder or a mentioned role.
             # Keep the event pending; stable delivery IDs deduplicate the accepted turns.
-            if pending:
+            if pending or plan.hold:
                 return None
             if taken:
                 person = event.kind == "comment" and event.actor.session_id is None
@@ -1672,7 +1737,9 @@ class FactoryNotifications:
         """The role's session while it still works as the role in this project."""
         if role is None:
             return None
-        session = self._runtime.project_session(project, role.active_session_id)
+        session = self._runtime.project_session(
+            project, role.active_session_id, label_keys=(PROJECT_IDENTITY_LABEL_KEY,)
+        )
         if session is None or session.labels.get(PROJECT_IDENTITY_LABEL_KEY) != role.id:
             return None
         return session
@@ -1738,10 +1805,7 @@ class FactoryNotifications:
     def _assignee_session(
         self, project: Project, ticket: Ticket, roles: dict[str, ProjectIdentity]
     ) -> str | None:
-        value = next(
-            (label["value"] for label in ticket.labels if label["key"] == ASSIGNEE_LABEL), None
-        )
-        session = self._role_session(project, roles.get(assigned_identity(value) or ""))
+        session = self._role_session(project, roles.get(_assigned_identity_id(ticket) or ""))
         return session.id if session is not None else None
 
     def _worker_tiers(
@@ -1791,8 +1855,8 @@ class FactoryNotifications:
     def _review(
         self, project: Project, ticket: Ticket, event: TicketEvent, load_roles: _HopRoles
     ) -> _Plan | int:
-        """Hand a ticket moving into review to the Reviewer, or pass an agent's comment
-        on it between the Reviewer and the worker."""
+        """Hand a ticket moving into review to each listed reviewer, or pass an agent's
+        comment on it between the first reviewer and the worker."""
         settings = factory_settings(project.config)
         stage = review_stage(settings, project_stages(settings))
         reviewer_ids = reviewer_identities(settings)
@@ -1803,36 +1867,84 @@ class FactoryNotifications:
         moved_in = event.kind == "updated" and moved_to == stage.id
         if not moved_in and (event.kind != "comment" or ticket.stage_id != stage.id):
             return NOTIFICATION_DIGEST_PENDING
-        reviewer = self._role_session(
-            project, self._runtime.identities.get_identity(project.id, reviewer_ids[0])
-        )
         author = event.actor.session_id
-        if reviewer is not None and author == reviewer.id and moved_in:
-            return NOTIFICATION_DIGEST_PENDING
         if moved_in:
-            deliveries = [_Delivery(reviewer, review_turn(ticket, stage.name))] if reviewer else []
-            return _Plan([deliveries], automatic="ticket_update")
+            # A single reviewer needs no role listing.
+            identity = (
+                load_roles().get(reviewer_ids[0])
+                if len(reviewer_ids) > 1
+                else self._runtime.identities.get_identity(project.id, reviewer_ids[0])
+            )
+            first = self._role_session(project, identity)
+            if first is None:
+                # The move waits for the first reviewer; the others get it in the same pass.
+                return _Plan([[]], automatic="ticket_update")
+            # Once the ticket has left review, only the first reviewer gets the move.
+            extras = reviewer_ids[1:] if ticket.stage_id == stage.id else []
+            others = self._reviewer_sessions(project, extras, load_roles) if extras else {}
+            deliveries = [
+                _Delivery(session, review_turn(ticket, stage.name))
+                for session in (first, *others.values())
+                if session.id != author
+            ]
+            # A listed reviewer role not running yet keeps the move pending until it starts.
+            waiting = bool(extras) and len(others) < len(
+                [identity_id for identity_id in extras if identity_id in load_roles()]
+            )
+            if not deliveries and not waiting:
+                return NOTIFICATION_DIGEST_PENDING
+            return _Plan([deliveries], automatic="ticket_update", hold=waiting)
         assert author is not None
-        # The other listed reviewers aren't workers. What they write isn't relayed to the
-        # first reviewer, just as the first reviewer's own comments aren't.
+        # A relay names its author's role, so it reads the pass's role listing.
+        roles = load_roles()
+        reviewer = self._role_session(project, roles.get(reviewer_ids[0]))
+        # The other listed reviewers' comments go to the worker as the Reviewer's do, never
+        # to the first reviewer.
         also_reviewing = self._reviewer_sessions(project, reviewer_ids[1:], load_roles)
-        if author in also_reviewing:
-            return NOTIFICATION_DIGEST_PENDING
+        text = str(event.payload.get("text") or "")
+        names = {role.id: role.name for role in roles.values()}
+        router_id = effective_router(settings, list(roles))
+        from_reviewer = author in also_reviewing or (
+            reviewer is not None and author == reviewer.id
+        )
+        if not from_reviewer:
+            kind = _relay_author(roles, author, router_id)
+            signed = label_values(ticket.labels)
+            reviewed = [signed.get(key, "") for key in _REVIEWED_LABELS]
+            ask = relay_ask(
+                text,
+                author=kind,
+                reviewed=reviewed,
+                mentioned=reviewer_ids[0] in mentioned_roles(text, names),
+            )
+            # A worker's status in review waits for a new head or an ask to wake the Reviewer.
+            if (kind == "worker" and ask == "info") or not self._relay_allowed(event):
+                return NOTIFICATION_DIGEST_PENDING
+            turn = relay_turn(ticket, author, text, author=kind, ask=ask)
+            return _Plan([[_Delivery(reviewer, turn)]] if reviewer is not None else [], relay=True)
         if not self._relay_allowed(event):
             return NOTIFICATION_DIGEST_PENDING
-        text = str(event.payload.get("text") or "")
-        if reviewer is None or author != reviewer.id:
-            turn = relay_turn(ticket, author, text, to_reviewer=True)
-            return _Plan([[_Delivery(reviewer, turn)]] if reviewer is not None else [], relay=True)
         comments = self._runtime.tickets.recent_events(
             project.id, ticket.id, "comment", before=event.position, limit=_RECENT_COMMENTS
         )
-        turn = relay_turn(ticket, author, text, to_reviewer=False)
-        roles = load_roles()
-        router = self._role_session(
-            project, roles.get(effective_router(settings, list(roles)) or "")
+        kind = "co_reviewer" if author in also_reviewing else "the_reviewer"
+        assignee = _assigned_identity_id(ticket)
+        mentions = mentioned_roles(text, names)
+        if kind == "co_reviewer" and router_id in mentions:
+            # Another reviewer's mention of the router goes to the router's digest.
+            return NOTIFICATION_DIGEST_PENDING
+        ask = relay_ask(
+            text,
+            author=kind,
+            mentioned=assignee is not None and assignee in mentions,
         )
-        excluded = {reviewer.id, router.id if router is not None else None, *also_reviewing}
+        turn = relay_turn(ticket, author, text, author=kind, ask=ask)
+        router = self._role_session(project, roles.get(router_id or ""))
+        excluded = {
+            reviewer.id if reviewer is not None else None,
+            router.id if router is not None else None,
+            *also_reviewing,
+        }
         tiers = self._worker_tiers(
             project,
             ticket,
@@ -1845,16 +1957,16 @@ class FactoryNotifications:
 
     def _reviewer_sessions(
         self, project: Project, identity_ids: Sequence[str], load_roles: _HopRoles
-    ) -> set[str]:
-        """The live sessions of the listed reviewers *identity_ids*. Nothing is read when
-        there are none, as in a project with a single reviewer."""
+    ) -> dict[str, Conversation]:
+        """The live sessions of the listed reviewers *identity_ids*, by id and in order.
+        Nothing is read when there are none, as in a project with a single reviewer."""
         if not identity_ids:
-            return set()
+            return {}
         roles = load_roles()
         sessions = [
             self._role_session(project, roles.get(identity_id)) for identity_id in identity_ids
         ]
-        return {session.id for session in sessions if session is not None}
+        return {session.id: session for session in sessions if session is not None}
 
     def _relay_allowed(self, event: TicketEvent) -> bool:
         now = self._clock()
