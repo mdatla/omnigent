@@ -103,6 +103,7 @@ from tests._helpers.polling import poll_until_async
 from tests._helpers.session import bundle_files
 from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.budgets import budget
+from tests.factory._beta_helpers import record_project_team
 from tests.factory.test_session_ids import DECIMAL, OWNER, _project
 from tests.server.helpers import observe_activity
 from tests.server.routes.test_factory_routes import AS_BOB, BOB, _from_agent, _share, _token_only
@@ -3983,7 +3984,8 @@ async def test_a_team_projects_managers_start_any_role(
 ) -> None:
     """On a verified team's project a Manager in person starts any role as the owner may,
     recorded as its starter; the Lead's start keeps today's answers. Only a non-owner
-    Manager's role start reads the team, and never while the role's start lock is held."""
+    Manager's role start on a team's row reads the team, never while the role's start lock
+    is held."""
     from omnigent.factory import identity_sessions
     from omnigent.factory.team import FactoryTeam
 
@@ -4002,6 +4004,7 @@ async def test_a_team_projects_managers_start_any_role(
         return None if who == "personal_manager" else FactoryTeam("team-a", "principal", "host")
 
     app.state.factory.factory_team = team_of
+    record_project_team(db_uri, project_id, None if who == "personal_manager" else "team-a")
     if who != "owner":
         _share(db_uri, project_id, LEVEL_EDIT if who == "team_editor" else LEVEL_MANAGE)
     headers = HEADERS if who == "owner" else _from_agent(db_uri, BOB) if who == "agent" else AS_BOB
@@ -4021,9 +4024,7 @@ async def test_a_team_projects_managers_start_any_role(
         assert identity.active_session_id is None
     lead = await _start(client, project_id, "orchestrator", headers)
     assert lead.status_code == (403 if who in ("team_editor", "agent") else 200), lead.text
-    assert locked == (
-        [False] if who in ("team_manager", "personal_manager", "unreadable_team") else []
-    )
+    assert locked == ([False] if who in ("team_manager", "unreadable_team") else [])
 
 
 @pytest.mark.parametrize("form", ["inprocess", "http"])
@@ -6247,7 +6248,7 @@ OWNER_LABEL_SPELLING_EDITS: list[dict[str, Any]] = [
 ]
 
 
-# Effective launch settings stay exhaustive for ordinary creators.
+# Effective launch settings for ordinary creators and a Factory-disabled Pi control.
 _APPROVAL_CREATE_SETTINGS = [
     pytest.param(
         "claude-native",
@@ -6376,6 +6377,16 @@ _APPROVAL_CREATE_SETTINGS = [
         {"terminal_launch_args": ["--omnigent-approval=never"]},
         True,
         id="pi-request-skip",
+    ),
+    pytest.param(
+        "pi-native",
+        "",
+        ["--omnigent-approval="],
+        False,
+        {"terminal_launch_args": ["--omnigent-approval="]},
+        True,
+        # With Factory off, create skips Pi approval validation and stores the value as sent.
+        id="pi-request-malformed",
     ),
     pytest.param(
         "devin-native",
@@ -6537,11 +6548,17 @@ _APPROVAL_CREATE_SETTINGS = [
 ]
 
 
+# Multipart and JSON creates gate on agent_scope_enabled and share the Pi check in
+# require_agent_create_keeps_approval, so one transport covers these rows.
+_NARROW_APPROVAL_CREATE_SETTINGS = {"pi-request-malformed": ({"flag-off", "agent"}, {"json"})}
+
+
 def _approval_create_cases(*, refused: bool) -> list[Any]:
     cases = []
-    controls = {"claude-default", "claude-spec-skip", "pi-verbose", "genie-default"}
+    controls = {"claude-spec-skip", "pi-verbose", "genie-default"}
     for setting in _APPROVAL_CREATE_SETTINGS:
         harness, config, expected_args, keeps_approval, options, role_refused = setting.values
+        narrow_selection = _NARROW_APPROVAL_CREATE_SETTINGS.get(setting.id)
         for actor in (
             "agent",
             "agent-child",
@@ -6554,6 +6571,7 @@ def _approval_create_cases(*, refused: bool) -> list[Any]:
             selected = controls
             if actor in {"agent-child", "role"}:
                 selected = controls | {
+                    "claude-default",
                     "claude-sdk-default",
                     "claude-sdk-auto",
                     "cursor-default",
@@ -6572,9 +6590,14 @@ def _approval_create_cases(*, refused: bool) -> list[Any]:
                     "pi-default",
                     "pi-request-skip",
                 }
-            if actor != "agent" and setting.id not in selected:
+            if narrow_selection is not None:
+                if actor not in narrow_selection[0]:
+                    continue
+            elif actor != "agent" and setting.id not in selected:
                 continue
             for path in ("multipart", "json"):
+                if narrow_selection is not None and path not in narrow_selection[1]:
+                    continue
                 # JSON validates this request mode before the approval guard.
                 if path == "json" and "permission_mode" in options:
                     continue
@@ -6707,7 +6730,7 @@ async def test_factory_session_create_preserves_approval(
     request_options: dict[str, Any],
     children: tuple[bool, ...],
 ) -> None:
-    """Approved choices survive persistence, including inherited role restrictions."""
+    """Allowed creates persist launch args, role restrictions and Factory-off passthrough."""
     client, conversations, before, responses = approval_create
     created = set()
     for child, response in responses:

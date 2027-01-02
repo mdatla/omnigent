@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import itertools
 import re
 import threading
 from collections.abc import Callable, Iterator
@@ -15,11 +16,12 @@ from unittest.mock import Mock
 import httpx
 import pytest
 import sqlalchemy as sa
+from asgiref.testing import ApplicationCommunicator
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.types import Message, Receive, Scope, Send
 
-from omnigent.db.db_models import SqlConversation
+from omnigent.db.db_models import SqlConversation, SqlConversationMetadata
 from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import get_or_create_engine
 from omnigent.debug_logging import current_user_id
@@ -29,6 +31,15 @@ from omnigent.factory.agent_rules import PROJECT_OR_SERVER_AGENT
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.team import FactoryTeam
+from omnigent.host.frames import (
+    CAP_SESSION_STOP_STATUS,
+    HostHelloFrame,
+    HostSessionStopStatusFrame,
+    HostSessionStopStatusResultFrame,
+    decode_host_frame,
+    encode_host_frame,
+)
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import (
     LEVEL_COMMENT,
     LEVEL_EDIT,
@@ -37,10 +48,12 @@ from omnigent.server.auth import (
     LEVEL_READ,
     RESERVED_USER_PUBLIC,
     SharingMode,
+    UnifiedAuthProvider,
 )
 from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
 from omnigent.server.permissions import check_session_access, project_session_access_scope
 from omnigent.server.routes._auth_helpers import require_access_and_level_sync
+from omnigent.server.routes.host_tunnel import create_host_tunnel_router
 from omnigent.server.routes.sessions import routes_core
 from omnigent.server.session_orchestration import require_owned_session
 from omnigent.server.session_sharing import project_policy_read_scope
@@ -49,10 +62,19 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store import factory_config_enabled
+from omnigent.stores.project_store import sqlalchemy_store as project_store_module
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.factory_team import team_hook
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import is_write_statement, recorded_statements
+from tests.budgets import budget
+from tests.factory._beta_helpers import record_project_team
+from tests.server.helpers import wait_for_tunnel_registration
+from tests.server.integration.test_host_tunnel_route import (
+    _HOST_ID,
+    _TUNNEL_PATH,
+    _websocket_scope,
+)
 from tests.server.test_factory_lifecycle import FACTORY_TABLES
 from tests.server.test_project_access_provider import (
     _PROVIDER_METHODS,
@@ -1420,6 +1442,7 @@ async def test_a_shared_project_is_readable_without_its_defaults_but_not_writabl
     async with _client(app) as client:
         _, project_id = await _seed(db_uri, client, opted_in=True, level=level)
         calls = team_hook(app.state.factory, team)
+        record_project_team(db_uri, project_id, team.owner_team if team else None)
         fetched = (await client.get(f"/v1/projects/{project_id}", headers=AS_BOB)).json()
         get_calls = len(calls)
         listed = (await client.get("/v1/projects", headers=AS_BOB)).json()["shared_projects"]
@@ -1440,9 +1463,8 @@ async def test_a_shared_project_is_readable_without_its_defaults_but_not_writabl
     assert fetched.items() >= shared.items() and bool(fetched["config"]) == creator
     assert listed == [{**fetched, "config": {}}]
     assert patched.status_code == (200 if creator else 404), patched.text
-    # A personal project's Manager learns it is personal from the hook as well.
-    reads = {LEVEL_READ: 0, LEVEL_EDIT: 0, LEVEL_MANAGE: 1}[level]
-    assert (get_calls, list_calls, patch_calls) == (reads, 0, reads)
+    # Only a team row's Manager reads the team; a personal row answers without it.
+    assert (get_calls, list_calls, patch_calls) == (int(creator), 0, int(creator))
     assert deleted.status_code == (200 if level == LEVEL_MANAGE else 403), deleted.text
     assert remaining.status_code == (404 if level == LEVEL_MANAGE else 200)
     assert renamed.status_code == 200, renamed.text
@@ -1482,6 +1504,7 @@ async def test_a_team_projects_manager_edits_its_settings_within_the_owners_choi
             project_id, actor_user_id=ALICE, changes={"home_space_id": "overview_1"}
         )
         team_hook(app.state.factory, TEAM)
+        record_project_team(db_uri, project_id, "team-a")
         home = (await client.get(url, headers=AS_ALICE)).json()["config"]["factory"]
         read = (await client.get(url, headers=AS_BOB)).json()["config"]
         echoed = await client.patch(url, json={"config": config}, headers=AS_BOB)
@@ -1528,11 +1551,14 @@ async def test_a_team_projects_manager_edits_its_settings_within_the_owners_choi
 
 @pytest.mark.asyncio
 async def test_an_owners_patch_reads_its_project_once_more_and_no_hook_reads_no_team(
-    runtime_init: None, db_uri: str, tmp_path: Path
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """With Factory on, an owner's rename reads the project once before the update it makes
     with Factory off. With no team hook installed, a Manager's GET, list and PATCH run a
     Viewer's queries, so no team read path runs."""
+    # Give each rename a distinct second so both UPDATEs include updated_at.
+    timestamps = itertools.count(1_000_000_000)
+    monkeypatch.setattr(project_store_module, "now_epoch", lambda: next(timestamps))
     app, _ = _app(db_uri, tmp_path, _factory_for({ALICE, BOB}))
 
     def queries(statements: list[str]) -> list[str]:
@@ -1740,3 +1766,317 @@ async def test_runner_binds_read_one_project_row_and_refuse_only_cleanup_marks(
     store.update_conversation(fork.id, archived=True)
     for launched in (role, fork):
         assert store.set_runner_id(launched.id, "e" * 32, launch_binding=launched)
+
+
+# Guard missing-history repair authority, exact runner evidence, races and gate darkness.
+@pytest.mark.parametrize(
+    "case,code",
+    [
+        ("stopped", None),
+        ("empty", None),
+        ("split_store", None),
+        ("bounded", None),
+        ("project_nonowner", "project_not_owner"),
+        ("session_nonowner", "session_not_owner"),
+        ("no_grant", "not_found"),
+        ("family_nonowner", "session_not_owner"),
+        ("agent", "not_found"),
+        ("wrong_replica", "wrong_replica"),
+        ("unsharded", "host_not_connected"),
+        ("spans_replicas", "family_spans_replicas"),
+        ("deleted", "host_deleted"),
+        ("unknown", "unknown"),
+        ("offline", "host_not_connected"),
+        ("other_host_owner", "host_deleted"),
+        ("no_runner", "missing_runner_binding"),
+        ("no_host", "missing_host_binding"),
+        ("binding_race", "session_changed"),
+        ("membership_race", "session_changed"),
+        ("archive_race", "session_changed"),
+        ("project_race", "session_changed"),
+        ("flags_off", "not_found"),
+        ("extra_field", "not_found"),
+        ("opted_out", "not_found"),
+    ],
+)
+async def test_missing_history_owner_repair(
+    runtime_init, db_uri, tmp_path, monkeypatch, case, code
+) -> None:
+    sessions = SqlAlchemyConversationStore(
+        db_uri, f"sqlite:///{tmp_path / 'history.db'}" if case == "split_store" else None
+    )
+    app, _ = _app(
+        db_uri, tmp_path, "" if case == "flags_off" else "factory", conversation_store=sessions
+    )
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    hosts = HostStore(db_uri)
+    app.state.host_store = hosts
+    registry = app.state.host_registry
+    remote_host_id = _HOST_ID if case in {"wrong_replica", "unsharded"} else "c" * 32
+    monkeypatch.setattr(
+        app.state.runner_router,
+        "host_is_on_another_replica",
+        lambda host_id: (
+            case in {"wrong_replica", "spans_replicas", "unsharded"} and host_id == remote_host_id
+        ),
+    )
+    if case in {"wrong_replica", "spans_replicas", "unsharded"}:
+        monkeypatch.setattr(routes_core, "_deployment_is_sharded", lambda: case != "unsharded")
+    comm = None
+    task = None
+    try:
+        async with _client(app) as client:
+            if case == "split_store":
+                _seed_session(db_uri, ALICE)
+                root = sessions.create_conversation(agent_id=AGENT_ID).id
+                permissions.grant(ALICE, root, LEVEL_OWNER)
+                project_id = (
+                    await client.post("/v1/projects", headers=AS_ALICE, json={"name": "Board"})
+                ).json()["id"]
+                sessions.set_conversation_project(root, project_id)
+                _set_opt_in(db_uri, project_id, enabled=True)
+            else:
+                root, project_id = await _seed(db_uri, client, opted_in=True, level=None)
+            sibling = sessions.create_conversation(agent_id=AGENT_ID, project_id=project_id)
+            permissions.grant(ALICE, sibling.id, LEVEL_OWNER)
+            sessions.add_new_sibling(root, sibling.id, user_id=ALICE, move_existing=True)
+            sessions.update_conversation(sibling.id, archived=True)
+            runner_by_session = {root: "a" * 32, sibling.id: "b" * 32}
+            if case == "bounded":
+                for runner in ("c", "d", "e"):
+                    member = sessions.create_conversation(agent_id=AGENT_ID, project_id=project_id)
+                    permissions.grant(ALICE, member.id, LEVEL_OWNER)
+                    sessions.add_new_sibling(root, member.id, user_id=ALICE, move_existing=True)
+                    sessions.update_conversation(member.id, archived=True)
+                    runner_by_session[member.id] = runner * 32
+            hosts.upsert_on_connect(
+                _HOST_ID, "test-host", BOB if case == "other_host_owner" else ALICE
+            )
+            with sessions._engine.begin() as connection:
+                for member_id, runner in runner_by_session.items():
+                    connection.execute(
+                        sa.update(SqlConversationMetadata)
+                        .where(SqlConversationMetadata.id == member_id)
+                        .values(
+                            runner_id=None
+                            if case in {"empty", "no_runner", "project_nonowner"}
+                            else runner,
+                            host_id=None
+                            if case in {"empty", "no_host", "project_nonowner"}
+                            else (
+                                remote_host_id
+                                if case == "spans_replicas" and member_id == sibling.id
+                                else _HOST_ID
+                            ),
+                            workspace="/tmp/example",
+                        )
+                    )
+            headers = dict(AS_ALICE)
+            if case == "project_nonowner":
+                for member_id in runner_by_session:
+                    permissions.grant(BOB, member_id, LEVEL_OWNER)
+                headers = dict(AS_BOB)
+            if case in {"session_nonowner", "family_nonowner"}:
+                permissions.grant(
+                    ALICE, root if case == "session_nonowner" else sibling.id, LEVEL_EDIT
+                )
+            if case == "agent":
+                headers[ORCHESTRATION_SOURCE_HEADER] = sibling.id
+            if case == "opted_out":
+                _set_opt_in(db_uri, project_id, enabled=False)
+            # The history loss is at the storage boundary; metadata and grants survive.
+            with sessions._conv_engine.begin() as connection:
+                connection.execute(sa.delete(SqlConversation).where(SqlConversation.id == root))
+            if case not in {"offline", "other_host_owner", "wrong_replica", "unsharded"}:
+                host_app = FastAPI()
+                host_app.include_router(
+                    create_host_tunnel_router(
+                        registry, hosts, auth_provider=UnifiedAuthProvider(source="header")
+                    ),
+                    prefix="/v1",
+                )
+                scope = _websocket_scope(_TUNNEL_PATH)
+                scope["headers"] = [(b"x-forwarded-email", ALICE.encode())]
+                comm = ApplicationCommunicator(host_app, scope)
+                await comm.send_input({"type": "websocket.connect"})
+                assert (await comm.receive_output(timeout=budget(5)))["type"] == "websocket.accept"
+                await comm.send_input(
+                    {
+                        "type": "websocket.receive",
+                        "text": encode_host_frame(
+                            HostHelloFrame(
+                                version="0.1.0",
+                                frame_protocol_version=1,
+                                name="test-host",
+                                capabilities=[CAP_SESSION_STOP_STATUS],
+                            )
+                        ),
+                    }
+                )
+                await wait_for_tunnel_registration(comm, registry, _HOST_ID)
+            if case == "deleted":
+                hosts.delete_host(_HOST_ID)
+                # Preserve an orphaned binding while its deleted host's tunnel remains open.
+                with sessions._engine.begin() as connection:
+                    connection.execute(
+                        sa.update(SqlConversationMetadata)
+                        .where(SqlConversationMetadata.id.in_(runner_by_session))
+                        .values(host_id=_HOST_ID)
+                    )
+                assert registry.get(_HOST_ID) is not None
+            expected = sessions.get_session_repair_members(root)
+            repair = {
+                "archived": True,
+                "project_id": "",
+                "labels": {"omni_project": "", "example": "value"},
+            }
+            if case == "extra_field":
+                repair["title"] = "Example"
+            if case == "no_grant":
+                for session_id in ("f" * 32, sibling.id, root):
+                    baseline = await client.patch(
+                        f"/v1/sessions/{session_id}", headers=AS_BOB, json={"archived": True}
+                    )
+                    response = await client.patch(
+                        f"/v1/sessions/{session_id}", headers=AS_BOB, json=repair
+                    )
+                    assert baseline.status_code == 404, baseline.text
+                    assert response.status_code == baseline.status_code, response.text
+                    assert response.json() == baseline.json()
+                return
+            query_cases = {
+                "stopped",
+                "split_store",
+                "bounded",
+                "unknown",
+                "binding_race",
+                "membership_race",
+                "archive_race",
+                "project_race",
+            }
+            with _statements(db_uri) as statements:
+                task = asyncio.create_task(
+                    client.patch(f"/v1/sessions/{root}", headers=headers, json=repair)
+                )
+                if case in query_cases:
+                    queries = []
+                    for _ in range(min(4, len(runner_by_session))):
+                        outbound = await comm.receive_output(timeout=budget(5))
+                        query = decode_host_frame(outbound["text"])
+                        assert isinstance(query, HostSessionStopStatusFrame)
+                        assert query.runner_id == runner_by_session[query.session_id]
+                        queries.append(query)
+                    if case == "bounded":
+                        assert len(registry.get(_HOST_ID).pending_session_stop_status) == 4
+                        first = queries.pop()
+                        await comm.send_input(
+                            {
+                                "type": "websocket.receive",
+                                "text": encode_host_frame(
+                                    HostSessionStopStatusResultFrame(
+                                        request_id=first.request_id,
+                                        session_id=first.session_id,
+                                        runner_id=first.runner_id,
+                                        status="stopped",
+                                    )
+                                ),
+                            }
+                        )
+                        outbound = await comm.receive_output(timeout=budget(5))
+                        fifth = decode_host_frame(outbound["text"])
+                        assert isinstance(fifth, HostSessionStopStatusFrame)
+                        assert fifth.runner_id == runner_by_session[fifth.session_id]
+                        assert {query.session_id for query in [first, *queries, fifth]} == set(
+                            runner_by_session
+                        )
+                        queries.append(fifth)
+                    else:
+                        assert {query.session_id for query in queries} == set(runner_by_session)
+                    if case == "binding_race":
+                        with sessions._engine.begin() as connection:
+                            connection.execute(
+                                sa.update(SqlConversationMetadata)
+                                .where(SqlConversationMetadata.id == root)
+                                .values(runner_id="c" * 32)
+                            )
+                    elif case == "membership_race":
+                        added = sessions.create_conversation(
+                            agent_id=AGENT_ID, project_id=project_id
+                        )
+                        sessions.update_conversation(added.id, archived=True)
+                        with sessions._engine.begin() as connection:
+                            connection.execute(
+                                sa.update(SqlConversationMetadata)
+                                .where(SqlConversationMetadata.id == added.id)
+                                .values(family_id=expected[0].family_id)
+                            )
+                    elif case == "archive_race":
+                        sessions.update_conversation(sibling.id, archived=False)
+                    elif case == "project_race":
+                        with sessions._engine.begin() as connection:
+                            connection.execute(
+                                sa.update(SqlConversationMetadata)
+                                .where(SqlConversationMetadata.id == root)
+                                .values(project_id=None)
+                            )
+                    expected = sessions.get_session_repair_members(root)
+                    for query in queries:
+                        await comm.send_input(
+                            {
+                                "type": "websocket.receive",
+                                "text": encode_host_frame(
+                                    HostSessionStopStatusResultFrame(
+                                        request_id=query.request_id,
+                                        session_id=query.session_id,
+                                        runner_id=query.runner_id,
+                                        status="unknown" if case == "unknown" else "stopped",
+                                    )
+                                ),
+                            }
+                        )
+                response = await asyncio.wait_for(task, budget(10))
+            if code is None:
+                assert response.status_code == 200, response.text
+                snapshot = response.json()
+                assert snapshot["archived"] and snapshot["project_id"] is None
+                assert snapshot["items"] == [] and snapshot["status"] == "idle"
+                assert snapshot["agent_id"] == "" and snapshot["created_at"] == 0
+                assert all(
+                    member.project_id is None
+                    for member in sessions.get_session_repair_members(root)
+                )
+                assert sessions.get_labels(root, ("example",))["example"] == "value"
+            else:
+                status = {"not_found": 404, "wrong_replica": 400}.get(code, 409)
+                assert response.status_code == status, response.text
+                assert code in response.text
+                if case == "wrong_replica":
+                    assert response.json()["error"]["code"] == "wrong_replica"
+                    assert response.json()["error"]["slice_key"] == _HOST_ID
+                assert sessions.get_session_repair_members(root) == expected
+                assert "example" not in sessions.get_labels(root, ("example",))
+            assert sessions.get_conversation(root) is None
+            if (
+                case not in query_cases
+                and case != "empty"
+                and code not in {"host_deleted", "host_not_connected"}
+            ):
+                assert not any("FROM hosts" in sql for _, sql in statements)
+            if case == "empty":
+                assert not any("FROM hosts" in sql for _, sql in statements)
+                assert not registry.get(_HOST_ID).pending_session_stop_status
+            if case == "flags_off":
+                with _statements(db_uri) as control:
+                    baseline = await client.patch(
+                        f"/v1/sessions/{root}", headers=headers, json={"archived": True}
+                    )
+                assert baseline.json() == response.json()
+                assert control == statements
+    finally:
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        if comm is not None:
+            await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+            await comm.wait(timeout=budget(5))
+        app.state.factory.close()
